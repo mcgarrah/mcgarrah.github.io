@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,17 +92,58 @@ def askpass_environment(github_url: str) -> tuple[dict[str, str], tempfile.Tempo
     return env, tempdir
 
 
-def fetch_refs(url: str, namespace: str, *, env: dict[str, str] | None = None) -> None:
-    run_git(
-        [
-            "fetch",
-            "--no-tags",
-            "--prune",
-            url,
-            f"+refs/heads/*:refs/remotes/{namespace}/*",
-        ],
-        env=env,
+# Three fetch attempts total. Writes are deliberately outside this retry loop.
+FETCH_RETRY_DELAYS = (15, 30)
+
+
+def transient_fetch_error(message: str) -> bool:
+    """Retry transport interruptions, never credentials, TLS trust or ref errors."""
+    text = message.casefold()
+    permanent = (
+        "authentication failed", "could not read username", "invalid username",
+        "permission denied", "access denied", "repository not found",
+        "ssl certificate problem", "certificate verification failed",
+        "server certificate verification failed", "certificate verify failed",
+        "non-fast-forward", "protected branch", "couldn't find remote ref",
     )
+    if any(reason in text for reason in permanent):
+        return False
+    # A permission response takes precedence even if another line mentions a
+    # transient failure. Git/curl use both of these HTTP diagnostic formats.
+    status = r"(?:returned error:\s*|http(?:/[0-9.]+)?(?: code)?[ :=]+)"
+    if re.search(status + r"(?:401|403|404)\b", text):
+        return False
+    if re.search(status + r"(?:408|429|500|502|503|504)\b", text):
+        return True
+    return any(reason in text for reason in (
+        "could not resolve host", "could not resolve proxy", "failed to connect",
+        "couldn't connect to server", "connection timed out", "operation timed out",
+        "connection reset", "connection refused", "empty reply from server",
+        "remote end hung up unexpectedly", "early eof", "ssl_error_syscall",
+    ))
+
+
+def fetch_refs(url: str, namespace: str, *, env: dict[str, str] | None = None) -> None:
+    args = [
+        "fetch", "--no-tags", "--prune", url,
+        f"+refs/heads/*:refs/remotes/{namespace}/*",
+    ]
+    attempts = len(FETCH_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            run_git(args, env=env)
+            return
+        except SyncError as error:
+            if attempt == attempts - 1 or not transient_fetch_error(str(error)):
+                raise
+            delay = FETCH_RETRY_DELAYS[attempt]
+            # Do not repeat URLs, credentials or raw diagnostics in retry lines.
+            print(
+                f"RETRY fetch {namespace}: attempt {attempt + 1}/{attempts} failed "
+                f"with a temporary transport error; retrying in {delay}s",
+                file=sys.stderr, flush=True,
+            )
+            time.sleep(delay)
 
 
 def branches(namespace: str) -> dict[str, str]:
